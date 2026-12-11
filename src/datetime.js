@@ -24,7 +24,6 @@ import { normalizeZone } from "./impl/zoneUtil.js";
 import diff from "./impl/diff.js";
 import { parseRFC2822Date, parseISODate, parseHTTPDate, parseSQL } from "./impl/regexParser.js";
 import {
-  parseFromTokens,
   explainFromTokens,
   formatOptsToTokens,
   expandMacroTokens,
@@ -88,16 +87,15 @@ function possiblyCachedLocalWeekData(dt) {
 // clone really means, "make a new object with these modifications". all "setters" really use this
 // to create a new object while only changing some of the properties
 function clone(inst, alts) {
-  const current = {
+  const config = {
     ts: inst.ts,
     zone: inst.zone,
-    c: inst.c,
-    o: inst.o,
     loc: inst.loc,
     invalid: inst.invalid,
     wasHole: inst.wasHole,
+    old: inst,
   };
-  return new DateTime({ ...current, ...alts, old: current });
+  return new DateTime(Object.assign(config, alts));
 }
 
 // find the right offset a given local time. The o input is our guess, which determines which
@@ -123,8 +121,17 @@ function fixOffset(localTS, o, tz) {
     return [utcGuess, o2, false];
   }
 
-  // If it's different, we're in a hole time. The offset has changed, but the we don't adjust the time
-  return [localTS - Math.min(o2, o3) * 60 * 1000, Math.max(o2, o3), true];
+  // The second correction can still land on an offset observed around the target transition rather
+  // than the one that actually maps back to localTS. This matters when the guess came from a
+  // different offset era (for example, a zone that later moved across the date line). A hole has no
+  // self-consistent offset at all, so only call it a hole after the o3 candidate is tested.
+  const utcFromO3 = localTS - o3 * 60 * 1000;
+  const o4 = tz.offset(utcFromO3);
+  if (o3 === o4) {
+    return [utcFromO3, o3, false];
+  }
+
+  return [localTS - Math.min(o3, o4) * 60 * 1000, Math.max(o3, o4), true];
 }
 
 // convert an epoch timestamp into a calendar object with the given offset
@@ -149,31 +156,127 @@ function objToTS(obj, offset, zone) {
   return fixOffset(objToLocalTS(obj), offset, zone);
 }
 
+const dayStartCache = new Map();
+const DAY_START_CACHE_LIMIT = 10000;
+
+function clearDayStartCache() {
+  dayStartCache.clear();
+}
+
+function localDayNumber(c) {
+  return objToLocalTS({ ...c, hour: 0, minute: 0, second: 0, millisecond: 0 }) / 86400000;
+}
+
+// Resolve midnight once per zone/local-date/offset guess. Day splitting in schedules repeatedly
+// asks for the same boundaries, and this avoids re-running calendar normalization and Intl offset
+// lookups for every shift touching that date.
+function getDayStart(zone, dayNumber, offsetGuess) {
+  let byGuess = dayStartCache.get(zone);
+  if (byGuess === undefined) {
+    byGuess = new Map();
+    dayStartCache.set(zone, byGuess);
+  }
+
+  let bucket = byGuess.get(dayNumber);
+  if (bucket === undefined) {
+    bucket = [];
+    byGuess.set(dayNumber, bucket);
+    if (byGuess.size > DAY_START_CACHE_LIMIT) {
+      byGuess.clear();
+      byGuess.set(dayNumber, bucket);
+    }
+  }
+
+  for (let i = 0; i < bucket.length; i++) {
+    if (bucket[i].offsetGuess === offsetGuess) return bucket[i];
+  }
+
+  const c = tsToObj(dayNumber * 86400000, 0),
+    [ts, o, wasHole] = objToTS(
+      { ...c, hour: 0, minute: 0, second: 0, millisecond: 0 },
+      offsetGuess,
+      zone
+    ),
+    result = { ts, o, wasHole };
+  if (bucket.length >= 4) bucket.length = 0;
+  bucket.push({ offsetGuess, ...result });
+  return result;
+}
+
 // create a new DT instance by adding a duration, adjusting for DSTs
 function adjustTime(inst, dur) {
+  const fractionalYears = dur.years - Math.trunc(dur.years),
+    fractionalQuarters = dur.quarters - Math.trunc(dur.quarters),
+    fractionalMonths = dur.months - Math.trunc(dur.months),
+    fractionalWeeks = dur.weeks - Math.trunc(dur.weeks),
+    fractionalDays = dur.days - Math.trunc(dur.days);
+
+  let millisToAdd = 0;
+  if (
+    fractionalYears ||
+    fractionalQuarters ||
+    fractionalMonths ||
+    fractionalWeeks ||
+    fractionalDays ||
+    dur.hours ||
+    dur.minutes ||
+    dur.seconds ||
+    dur.milliseconds
+  ) {
+    millisToAdd =
+      fractionalYears || fractionalQuarters || fractionalMonths
+        ? Duration.fromObject({
+            years: fractionalYears,
+            quarters: fractionalQuarters,
+            months: fractionalMonths,
+            weeks: fractionalWeeks,
+            days: fractionalDays,
+            hours: dur.hours,
+            minutes: dur.minutes,
+            seconds: dur.seconds,
+            milliseconds: dur.milliseconds,
+          }).as("milliseconds")
+        : ((fractionalWeeks * 7 + fractionalDays) * 24 + dur.hours) * 60 * 60 * 1000 +
+          dur.minutes * 60 * 1000 +
+          dur.seconds * 1000 +
+          dur.milliseconds;
+  }
+
+  const calendarYears = Math.trunc(dur.years),
+    calendarQuarters = Math.trunc(dur.quarters),
+    calendarMonths = Math.trunc(dur.months),
+    calendarDays = Math.trunc(dur.days) + Math.trunc(dur.weeks) * 7;
+
+  if (
+    millisToAdd === 0 &&
+    !calendarYears &&
+    !calendarQuarters &&
+    !calendarMonths &&
+    calendarDays &&
+    inst.c.hour === 0 &&
+    inst.c.minute === 0 &&
+    inst.c.second === 0 &&
+    inst.c.millisecond === 0
+  ) {
+    return getDayStart(inst.zone, localDayNumber(inst.c) + calendarDays, inst.o);
+  }
+
+  // Fixed-length units can be added directly to the instant. This is the overwhelmingly common
+  // path for hourly schedules and avoids converting local fields through the time-zone machinery.
+  if (!calendarYears && !calendarQuarters && !calendarMonths && !calendarDays) {
+    const ts = inst.ts + millisToAdd;
+    return { ts, o: millisToAdd === 0 ? inst.o : inst.zone.offset(ts), wasHole: false };
+  }
+
   const oPre = inst.o,
-    year = inst.c.year + Math.trunc(dur.years),
-    month = inst.c.month + Math.trunc(dur.months) + Math.trunc(dur.quarters) * 3,
+    year = inst.c.year + calendarYears,
+    month = inst.c.month + calendarMonths + calendarQuarters * 3,
     c = {
       ...inst.c,
       year,
       month,
-      day:
-        Math.min(inst.c.day, daysInMonth(year, month)) +
-        Math.trunc(dur.days) +
-        Math.trunc(dur.weeks) * 7,
+      day: Math.min(inst.c.day, daysInMonth(year, month)) + calendarDays,
     },
-    millisToAdd = Duration.fromObject({
-      years: dur.years - Math.trunc(dur.years),
-      quarters: dur.quarters - Math.trunc(dur.quarters),
-      months: dur.months - Math.trunc(dur.months),
-      weeks: dur.weeks - Math.trunc(dur.weeks),
-      days: dur.days - Math.trunc(dur.days),
-      hours: dur.hours,
-      minutes: dur.minutes,
-      seconds: dur.seconds,
-      milliseconds: dur.milliseconds,
-    }).as("milliseconds"),
     localTS = objToLocalTS(c);
 
   let [ts, o, wasHole] = fixOffset(localTS, oPre, inst.zone);
@@ -185,6 +288,70 @@ function adjustTime(inst, dur) {
   }
 
   return { ts, o, wasHole };
+}
+
+const fixedUnitMillis = {
+  hour: 60 * 60 * 1000,
+  hours: 60 * 60 * 1000,
+  minute: 60 * 1000,
+  minutes: 60 * 1000,
+  second: 1000,
+  seconds: 1000,
+  millisecond: 1,
+  milliseconds: 1,
+};
+
+function fastPlus(inst, duration) {
+  if (
+    duration === null ||
+    typeof duration !== "object" ||
+    Duration.isDuration(duration) ||
+    Array.isArray(duration)
+  ) {
+    return null;
+  }
+
+  const keys = Object.keys(duration);
+  if (keys.length !== 1) return null;
+
+  const rawUnit = keys[0],
+    unit = rawUnit.toLowerCase(),
+    value = duration[rawUnit];
+  if (!Number.isFinite(value)) return null;
+
+  if (Object.prototype.hasOwnProperty.call(fixedUnitMillis, unit)) {
+    const ts = inst.ts + value * fixedUnitMillis[unit];
+    return clone(inst, {
+      ts,
+      o: value === 0 ? inst.o : inst.zone.offset(ts),
+      wasHole: false,
+    });
+  }
+
+  let days;
+  if ((unit === "day" || unit === "days") && Number.isInteger(value)) {
+    days = value;
+  } else if ((unit === "week" || unit === "weeks") && Number.isInteger(value)) {
+    days = value * 7;
+  } else {
+    return null;
+  }
+
+  if (days === 0) return clone(inst, { wasHole: false });
+  return clone(
+    inst,
+    adjustTime(inst, {
+      years: 0,
+      quarters: 0,
+      months: 0,
+      weeks: 0,
+      days,
+      hours: 0,
+      minutes: 0,
+      seconds: 0,
+      milliseconds: 0,
+    })
+  );
 }
 
 // helper useful in turning the results of parsing into real dates
@@ -528,6 +695,26 @@ let zoneOffsetTs;
 const zoneOffsetGuessCache = new Map();
 
 /**
+ * Cache for format parsers used by fromFormat.
+ *
+ * Tokenizing a format and compiling its parser is orders of magnitude more expensive than running
+ * it, and schedules commonly parse large batches with the same format.
+ *
+ * @ignore
+ */
+const formatParserCache = new Map();
+
+function cachedFormatParser(locale, fmt) {
+  const key = `${locale.locale}|${locale.numberingSystem}|${locale.outputCalendar}|${fmt}`;
+  let parser = formatParserCache.get(key);
+  if (parser === undefined) {
+    parser = new TokenParser(locale, fmt);
+    formatParserCache.set(key, parser);
+  }
+  return parser;
+}
+
+/**
  * A DateTime is an immutable data structure representing a specific date and time and accompanying methods. It contains class and instance methods for creating, parsing, interrogating, transforming, and formatting them.
  *
  * A DateTime comprises of:
@@ -572,9 +759,9 @@ export default class DateTime {
         c = config.old.c;
         o = config.old.o;
       } else {
-        // If an offset has been passed and we have not been called from
-        // clone(), we can trust it and avoid the offset calculation.
-        const ot = isNumber(config.o) && !config.old ? config.o : zone.offset(this.ts);
+        // An explicit offset from calendar math, a setter, or parsing is already consistent with
+        // this.ts. Trust it and avoid another Intl lookup at a known instant.
+        const ot = isNumber(config.o) ? config.o : zone.offset(this.ts);
         c = tsToObj(this.ts, ot);
         invalid = Number.isNaN(c.year) ? new Invalid("invalid input") : null;
         c = invalid ? null : c;
@@ -1001,7 +1188,12 @@ export default class DateTime {
         numberingSystem,
         defaultToEN: true,
       }),
-      [vals, parsedZone, specificOffset, invalid] = parseFromTokens(localeToUse, text, fmt);
+      {
+        result: vals,
+        zone: parsedZone,
+        specificOffset,
+        invalidReason: invalid,
+      } = cachedFormatParser(localeToUse, fmt).explainFromTokens(text);
     if (invalid) {
       return DateTime.invalid(invalid);
     } else {
@@ -1097,6 +1289,8 @@ export default class DateTime {
   static resetCache() {
     zoneOffsetTs = undefined;
     zoneOffsetGuessCache.clear();
+    formatParserCache.clear();
+    clearDayStartCache();
   }
 
   // INFO
@@ -1713,6 +1907,8 @@ export default class DateTime {
    */
   plus(duration) {
     if (!this.isValid) return this;
+    const fast = fastPlus(this, duration);
+    if (fast) return fast;
     const dur = Duration.fromDurationLike(duration);
     return clone(this, adjustTime(this, dur));
   }
@@ -1746,6 +1942,11 @@ export default class DateTime {
 
     const o = {},
       normalizedUnit = Duration.normalizeUnit(unit);
+
+    if (normalizedUnit === "days") {
+      return clone(this, getDayStart(this.zone, localDayNumber(this.c), this.o));
+    }
+
     switch (normalizedUnit) {
       case "years":
         o.month = 1;
@@ -1806,11 +2007,20 @@ export default class DateTime {
    * @return {DateTime}
    */
   endOf(unit, opts) {
-    return this.isValid
-      ? this.plus({ [unit]: 1 })
-          .startOf(unit, opts)
-          .minus(1)
-      : this;
+    if (!this.isValid) return this;
+
+    // The end of a unit is one millisecond before the next unit starts. For calendar units, step
+    // from the start of this unit: plus() from an arbitrary time of day can land on the second
+    // occurrence of an ambiguous midnight, or in a hole, and startOf() then overshoots a whole unit.
+    const normalized = typeof unit === "string" ? Duration.normalizeUnit(unit) : null;
+    const calendarUnit = ["years", "quarters", "months", "weeks", "days"].includes(normalized);
+    const start = calendarUnit ? this.startOf(unit, opts) : this;
+    const base = start.isValid ? start : this;
+
+    return base
+      .plus({ [unit]: 1 })
+      .startOf(unit, opts)
+      .minus(1);
   }
 
   // OUTPUT

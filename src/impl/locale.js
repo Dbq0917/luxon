@@ -169,7 +169,8 @@ function listStuff(loc, length, englishFn, intlFn) {
   } else if (mode === "en") {
     return englishFn(length);
   } else {
-    return intlFn(length);
+    // The list belongs to a shared Locale cache, so callers must not be able to mutate it.
+    return intlFn(length).slice();
   }
 }
 
@@ -337,6 +338,55 @@ const fallbackWeekSettings = {
   weekend: [6, 7],
 };
 
+// Locale instances are immutable apart from their lazily-built caches, which depend only on
+// configuration. Sharing them removes hundreds of bytes from every DateTime and lets all
+// DateTimes with the same configuration reuse the same Intl-derived lists.
+const localeCache = new Map();
+const LOCALE_CACHE_LIMIT = 100;
+const LOCALE_BUCKET_LIMIT = 20;
+
+function sameWeekSettings(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  if (a.firstDay !== b.firstDay || a.minimalDays !== b.minimalDays) return false;
+  if (a.weekend.length !== b.weekend.length) return false;
+  for (let i = 0; i < a.weekend.length; i++) {
+    if (a.weekend[i] !== b.weekend[i]) return false;
+  }
+  return true;
+}
+
+function getCachedLocale(locale, numberingSystem, outputCalendar, weekSettings, specifiedLocale) {
+  const specified = !!specifiedLocale;
+
+  let bucket = localeCache.get(locale);
+  if (bucket === undefined) {
+    if (localeCache.size >= LOCALE_CACHE_LIMIT) localeCache.clear();
+    localeCache.set(locale, (bucket = []));
+  }
+
+  for (let i = 0; i < bucket.length; i++) {
+    const entry = bucket[i];
+    if (
+      entry.specified === specified &&
+      entry.numberingSystem === numberingSystem &&
+      entry.outputCalendar === outputCalendar &&
+      sameWeekSettings(entry.weekSettings, weekSettings)
+    ) {
+      // Deep-freezing a DateTime also freezes its Locale. Do not propagate that damage to every
+      // other DateTime sharing the configuration.
+      if (Object.isExtensible(entry.loc)) return entry.loc;
+      bucket.splice(i, 1);
+      break;
+    }
+  }
+
+  if (bucket.length >= LOCALE_BUCKET_LIMIT) bucket.length = 0;
+  const loc = new Locale(locale, numberingSystem, outputCalendar, weekSettings, specifiedLocale);
+  bucket.push({ specified, numberingSystem, outputCalendar, weekSettings, loc });
+  return loc;
+}
+
 /**
  * @private
  */
@@ -358,11 +408,18 @@ export default class Locale {
     const numberingSystemR = numberingSystem || Settings.defaultNumberingSystem;
     const outputCalendarR = outputCalendar || Settings.defaultOutputCalendar;
     const weekSettingsR = validateWeekSettings(weekSettings) || Settings.defaultWeekSettings;
-    return new Locale(localeR, numberingSystemR, outputCalendarR, weekSettingsR, specifiedLocale);
+    return getCachedLocale(
+      localeR,
+      numberingSystemR,
+      outputCalendarR,
+      weekSettingsR,
+      specifiedLocale
+    );
   }
 
   static resetCache() {
     sysLocaleCache = null;
+    localeCache.clear();
     intlDTCache.clear();
     intlNumCache.clear();
     intlRelCache.clear();

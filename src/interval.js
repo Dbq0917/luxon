@@ -8,6 +8,7 @@ import * as Formats from "./impl/formats.js";
 import { parseISOIntervalEnd } from "./impl/regexParser.js";
 
 const INVALID = "Invalid Interval";
+const calendarUnits = ["years", "quarters", "months", "weeks", "days"];
 
 // checks if the start is equal to or before the end
 function validateStartEnd(start, end) {
@@ -276,7 +277,14 @@ export default class Interval {
       end = this.end;
     }
     end = end.startOf(unit, opts);
-    return Math.floor(end.diff(start, unit).get(unit)) + (end.valueOf() !== this.end.valueOf());
+    const diff = end.diff(start, unit).get(unit);
+    // Both endpoints are unit boundaries. Calendar diffs are therefore whole numbers even when
+    // DST skips midnight and startOf() normalizes to 01:00; flooring the floating-point remainder
+    // would drop that date.
+    const whole = calendarUnits.includes(Duration.normalizeUnit(unit))
+      ? Math.round(diff)
+      : Math.floor(diff);
+    return whole + (end.valueOf() !== this.end.valueOf());
   }
 
   /**
@@ -342,7 +350,7 @@ export default class Interval {
   }
 
   /**
-   * Split this Interval at each of the specified DateTimes
+   * Split this Interval at each distinct DateTime strictly inside it.
    * @param {...DateTime} dateTimes - the unit of time to count.
    * @return {Array}
    */
@@ -359,8 +367,10 @@ export default class Interval {
     while (s < this.e) {
       const added = sorted[i] || this.e,
         next = +added > +this.e ? this.e : added;
-      results.push(Interval.fromDateTimes(s, next));
-      s = next;
+      if (+s < +next) {
+        results.push(Interval.fromDateTimes(s, next));
+        s = next;
+      }
       i += 1;
     }
 
@@ -370,15 +380,24 @@ export default class Interval {
   /**
    * Split this Interval into smaller Intervals, each of the specified length.
    * Left over time is grouped into a smaller interval
-   * @param {Duration|Object|number} duration - The length of each resulting interval.
-   * @return {Array}
+   * @param {Duration|Object|number} duration - The positive length of each resulting interval.
+   * @return {Array} An array of intervals, or an empty array if the split cannot be completed.
    */
   splitBy(duration) {
-    const dur = Duration.fromDurationLike(duration);
+    const dur = Duration.fromDurationLike(duration),
+      durMillis = dur.as("milliseconds");
 
-    if (!this.isValid || !dur.isValid || dur.as("milliseconds") === 0) {
+    if (!this.isValid || !dur.isValid || !Number.isFinite(durMillis) || durMillis <= 0) {
       return [];
     }
+
+    const values = dur.toObject(),
+      anchored =
+        values.years !== undefined ||
+        values.quarters !== undefined ||
+        values.months !== undefined ||
+        (values.days !== undefined && values.days % 1 !== 0) ||
+        (values.weeks !== undefined && values.weeks % 1 !== 0);
 
     let { s } = this,
       idx = 1,
@@ -386,8 +405,11 @@ export default class Interval {
 
     const results = [];
     while (s < this.e) {
-      const added = this.start.plus(dur.mapUnits((x) => x * idx));
+      const added = anchored ? this.start.plus(dur.mapUnits((x) => x * idx)) : s.plus(dur);
       next = +added > +this.e ? this.e : added;
+      if (!added.isValid || +next <= +s) {
+        return [];
+      }
       results.push(Interval.fromDateTimes(s, next));
       s = next;
       idx += 1;
@@ -398,12 +420,23 @@ export default class Interval {
 
   /**
    * Split this Interval into the specified number of smaller intervals.
-   * @param {number} numberOfParts - The number of Intervals to divide the Interval into.
-   * @return {Array}
+   * @param {number} numberOfParts - The positive integer number of Intervals to divide the Interval into.
+   * @return {Array} An array of intervals, or an empty array if the count is invalid or the split cannot be completed.
    */
   divideEqually(numberOfParts) {
-    if (!this.isValid) return [];
-    return this.splitBy(this.length() / numberOfParts).slice(0, numberOfParts);
+    if (
+      !this.isValid ||
+      typeof numberOfParts !== "number" ||
+      !Number.isFinite(numberOfParts) ||
+      !Number.isInteger(numberOfParts) ||
+      numberOfParts <= 0
+    ) {
+      return [];
+    }
+
+    const duration = this.length() / numberOfParts;
+    if (!Number.isFinite(duration) || duration <= 0) return [];
+    return this.splitBy(duration).slice(0, numberOfParts);
   }
 
   /**

@@ -27,6 +27,7 @@
     "format": "prettier --write 'src/**/*.js' 'test/**/*.js' 'benchmarks/*.js'",
     "format-check": "prettier --check 'src/**/*.js' 'test/**/*.js' 'benchmarks/*.js'",
     "benchmark": "node benchmarks/index.js",
+    "benchmark:schedule": "npm run build-node && node --expose-gc benchmarks/schedule.js",
     "codecov": "codecov",
     "prepack": "babel-node tasks/buildAll.js",
     "prepare": "husky install",

@@ -55,6 +55,36 @@ function partsOffset(dtf, date) {
 }
 
 const ianaZoneCache = new Map();
+
+// Intl.DateTimeFormat.formatToParts is the dominant cost in DateTime creation. Schedules tend to
+// reuse the same instants (midnight/day boundaries) across many shifts, so cache exact offset
+// lookups per zone. The global bound keeps pathological, all-unique timestamp workloads in check.
+const offsetCacheByZone = new Map();
+const OFFSET_CACHE_LIMIT = 50000;
+let offsetCacheSize = 0;
+
+function cachedOffset(zoneName, ts, compute) {
+  let offsets = offsetCacheByZone.get(zoneName);
+  if (offsets === undefined) {
+    offsets = new Map();
+    offsetCacheByZone.set(zoneName, offsets);
+  }
+
+  let offset = offsets.get(ts);
+  if (offset === undefined) {
+    offset = compute();
+    if (offsetCacheSize >= OFFSET_CACHE_LIMIT) {
+      offsetCacheByZone.clear();
+      offsetCacheSize = 0;
+      offsets = new Map();
+      offsetCacheByZone.set(zoneName, offsets);
+    }
+    offsets.set(ts, offset);
+    offsetCacheSize += 1;
+  }
+  return offset;
+}
+
 /**
  * A zone identified by an IANA identifier, like America/New_York
  * @implements {Zone}
@@ -79,6 +109,8 @@ export default class IANAZone extends Zone {
   static resetCache() {
     ianaZoneCache.clear();
     dtfCache.clear();
+    offsetCacheByZone.clear();
+    offsetCacheSize = 0;
   }
 
   /**
@@ -204,32 +236,34 @@ export default class IANAZone extends Zone {
 
     if (isNaN(date)) return NaN;
 
-    const dtf = makeDTF(this.name);
-    let [year, month, day, adOrBc, hour, minute, second] = dtf.formatToParts
-      ? partsOffset(dtf, date)
-      : hackyOffset(dtf, date);
+    return cachedOffset(this.name, ts, () => {
+      const dtf = makeDTF(this.name);
+      let [year, month, day, adOrBc, hour, minute, second] = dtf.formatToParts
+        ? partsOffset(dtf, date)
+        : hackyOffset(dtf, date);
 
-    if (adOrBc === "BC") {
-      year = -Math.abs(year) + 1;
-    }
+      if (adOrBc === "BC") {
+        year = -Math.abs(year) + 1;
+      }
 
-    // because we're using hour12 and https://bugs.chromium.org/p/chromium/issues/detail?id=1025564&can=2&q=%2224%3A00%22%20datetimeformat
-    const adjustedHour = hour === 24 ? 0 : hour;
+      // because we're using hour12 and https://bugs.chromium.org/p/chromium/issues/detail?id=1025564&can=2&q=%2224%3A00%22%20datetimeformat
+      const adjustedHour = hour === 24 ? 0 : hour;
 
-    const asUTC = objToLocalTS({
-      year,
-      month,
-      day,
-      hour: adjustedHour,
-      minute,
-      second,
-      millisecond: 0,
+      const asUTC = objToLocalTS({
+        year,
+        month,
+        day,
+        hour: adjustedHour,
+        minute,
+        second,
+        millisecond: 0,
+      });
+
+      let asTS = +date;
+      const over = asTS % 1000;
+      asTS -= over >= 0 ? over : 1000 + over;
+      return (asUTC - asTS) / (60 * 1000);
     });
-
-    let asTS = +date;
-    const over = asTS % 1000;
-    asTS -= over >= 0 ? over : 1000 + over;
-    return (asUTC - asTS) / (60 * 1000);
   }
 
   /**
